@@ -5,6 +5,7 @@ import os
 import pymysql
 import requests
 
+#from FlaskApp.communication.pubnub_config import pubnub
 from pubnub.pnconfiguration import PNConfiguration
 from pubnub.pubnub import PubNub
 from .face_recognition import compare_to_database
@@ -396,11 +397,12 @@ def build_google_flow():
             "web": {
                 "client_id": GOOGLE_CLIENT_ID,
                 "client_secret": GOOGLE_CLIENT_SECRET,
-                "project_id": "keylesscontrol",
                 "auth_uri": "https://accounts.google.com/o/oauth2/auth",
                 "token_uri": "https://oauth2.googleapis.com/token",
-                "auth_provider_x509_cert_url": "https://www.googleapis.com/oauth2/v1/certs",
-                "redirect_uris": ["https://keylesscontrol.eu/google/callback"]
+                "redirect_uris": [
+                    "https://keylesscontrol.eu/google/callback",
+                    "https://www.keylesscontrol.eu/google/callback"
+                ]
             }
         },
         scopes=[
@@ -414,9 +416,17 @@ def build_google_flow():
 @app.route("/login/google")
 def login_with_google():
     flow = build_google_flow()
-    flow.redirect_uri = "https://keylesscontrol.eu/google/callback"
 
-    authorization_url, state = flow.authorization_url()
+    # Use EXACT domain of the incoming request
+    redirect_uri = request.url_root.rstrip("/") + "/google/callback"
+    flow.redirect_uri = redirect_uri
+
+    authorization_url, state = flow.authorization_url(
+        access_type='offline',
+        include_granted_scopes='true'
+    )
+
+    # store state safely
     session["google_oauth_state"] = state
 
     return redirect(authorization_url)
@@ -547,6 +557,30 @@ def allowed_file(filename):
 # racongition Config
 # -------------------------------------------------------
 
+def send_unlock_command():
+    """Send unlock command to hardware via PubNub."""
+    try:
+        pubnub.publish().channel("door_commands").message({
+            "command": "unlock",
+            "timestamp": time.strftime("%Y-%m-%d %H:%M:%S"),
+            "source": "face_recognition"
+        }).sync()
+        print("PubNub: Unlock command sent.")
+    except Exception as e:
+        print(f"PubNub Error: {e}")
+
+def send_deny_command():
+    try:
+        pubnub.publish().channel("door_commands").message({
+            "command": "deny",
+            "timestamp": time.strftime("%Y-%m-%d %H:%M:%S"),
+            "source": "face_recognition"
+        }).sync()
+        print("PubNub: Deny command sent.")
+    except Exception as e:
+        print(f"PubNub Error: {e}")
+
+
 @app.route("/recognize", methods=["GET", "POST"])
 def recognize():
     must_login = require_login()
@@ -559,26 +593,32 @@ def recognize():
         if not image:
             return render_template("recognize.html", error="No image uploaded")
 
-        # Save uploaded image temporarily
         temp_path = os.path.join(UPLOAD_FOLDER, "temp_recognition.jpg")
         image.save(temp_path)
 
-        # Load all users
         db = get_db()
         with db.cursor() as cursor:
             cursor.execute("SELECT user_id, name, image FROM Users")
             users = cursor.fetchall()
         db.close()
 
-        # Compare uploaded image vs DB
         match, user_row = compare_to_database(temp_path, users)
 
         if match:
+            send_unlock_command()
+
+            user = get_current_user()
+            if user:
+                log_action(user_id=user["user_id"], action="FaceUnlock")
+
+
             return render_template(
                 "recognize_result.html",
                 status="match",
                 user=user_row
             )
+
+        send_deny_command()
 
         return render_template(
             "recognize_result.html",
@@ -586,7 +626,6 @@ def recognize():
             user=None
         )
 
-    # GET request → render form
     return render_template("recognize.html")
 
 # -------------------------------------------------------
