@@ -1,26 +1,71 @@
 {% extends "base.html" %}
 {% block content %}
-<h2>Dashboard</h2>
-<p class="text-muted">Device activity logs</p>
 
-<table class="table table-striped table-bordered shadow-sm">
+<h2>Dashboard</h2>
+<p class="text-muted">System activity logs</p>
+
+<h4 class="mt-5">Motion Detection Logs</h4>
+
+<table class="table table-striped table-bordered">
     <thead class="table-dark">
         <tr>
-            <th>Device ID</th>
+            <th>Device</th>
             <th>Status</th>
-            <th>Timestamp</th>
+            <th>Alert</th>
+            <th>Event Time</th>
+            <th>Received</th>
         </tr>
     </thead>
     <tbody>
-        {% for log in logs %}
+        {% for log in motion_logs %}
         <tr>
-            <td>{{ log.device_id }}</td>
-            <td>{{ log.status }}</td>
-            <td>{{ log.timestamp }}</td>
+            <td>{{ log.device }}</td>
+            <td>
+                <span class="text-danger fw-bold">
+                    {{ log.motion_status }}
+                </span>
+            </td>
+            <td>{{ log.alert_message }}</td>
+            <td>{{ log.event_timestamp }}</td>
+            <td>{{ log.received_at }}</td>
         </tr>
         {% else %}
-        <tr><td colspan="3" class="text-center text-muted">No data yet</td></tr>
+        <tr>
+            <td colspan="5" class="text-center text-muted">
+                No motion detected
+            </td>
+        </tr>
         {% endfor %}
     </tbody>
 </table>
+
+
+<div class="card p-4 shadow-sm">
+    <h4 class="mb-3">Door Activity</h4>
+
+    {% if logs %}
+        <ul class="list-group">
+            {% for log in logs %}
+                <li class="list-group-item">
+
+                    <strong>{{ log.username if log.username else "Unknown User" }}</strong>
+
+                    {% if log.action == "Locked" %}
+                        <span class="text-danger">locked</span>
+                    {% else %}
+                        <span class="text-success">unlocked</span>
+                    {% endif %}
+
+                    the door at
+                    <span class="text-primary">{{ log.timestamp }}</span>
+
+                </li>
+            {% endfor %}
+        </ul>
+    {% else %}
+        <p class="text-muted">No logs yet.</p>
+    {% endif %}
+</div>
+
+
 {% endblock %}

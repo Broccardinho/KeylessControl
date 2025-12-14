@@ -1,11 +1,14 @@
 from flask import Flask, render_template, request, redirect, url_for, session
+from werkzeug.security import generate_password_hash, check_password_hash
 import time
 import os
 import pymysql
 import requests
 
+#from FlaskApp.communication.pubnub_config import pubnub
 from pubnub.pnconfiguration import PNConfiguration
 from pubnub.pubnub import PubNub
+from .face_recognition import compare_to_database
 
 # Google OAuth
 from google_auth_oauthlib.flow import Flow
@@ -20,7 +23,8 @@ import google.oauth2.id_token
 app = Flask(__name__)
 app.secret_key = os.environ.get("FLASK_SECRET_KEY", "fallback-secret")
 
-os.environ["OAUTHLIB_INSECURE_TRANSPORT"] = "1"   # remove in production
+# Remove this in production once HTTPS is fully enforced
+os.environ["OAUTHLIB_INSECURE_TRANSPORT"] = "1"
 
 
 # -------------------------------------------------------
@@ -33,6 +37,18 @@ DB_NAME = os.environ.get("DB_NAME")
 
 GOOGLE_CLIENT_ID = os.environ.get("GOOGLE_CLIENT_ID")
 GOOGLE_CLIENT_SECRET = os.environ.get("GOOGLE_CLIENT_SECRET")
+
+# -------------------------------------------------------
+# Encryption (Fernet)
+# -------------------------------------------------------
+from cryptography.fernet import Fernet
+
+FERNET_KEY = os.environ.get("FERNET_KEY")
+
+if not FERNET_KEY:
+    raise RuntimeError("FERNET_KEY is not set in environment variables")
+
+fernet = Fernet(FERNET_KEY)
 
 
 # -------------------------------------------------------
@@ -61,108 +77,362 @@ door_status = "Locked"
 
 
 # -------------------------------------------------------
-# Log Event
+# Logging Helper
 # -------------------------------------------------------
-def log_unlock_event():
-    """Log unlock event to DB and publish via PubNub."""
-
-    global door_status
-    door_status = "Unlocked"
-    timestamp = time.strftime("%Y-%m-%d %H:%M:%S")
-
-    google_user_id = session["google_user"]["sub"]
+def log_action(user_id: int, action: str):
+    """
+    Log a lock/unlock action to logtimes and optionally publish via PubNub.
+    Assumes logtimes schema:
+      id INT AUTO_INCREMENT PRIMARY KEY,
+      user_id INT NOT NULL,
+      action VARCHAR(20) NOT NULL,
+      timestamp TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+      ip_address VARCHAR(50)
+    """
+    ip = request.remote_addr or ""
 
     db = get_db()
     with db.cursor() as cursor:
         cursor.execute(
-            "INSERT INTO LogTimes (user_id, log_datetime) VALUES (%s, %s)",
-            (google_user_id, timestamp)
+            """
+            INSERT INTO logtimes (user_id, action, ip_address)
+            VALUES (%s, %s, %s)
+            """,
+            (user_id, action, ip)
         )
         db.commit()
     db.close()
 
+    # Publish to PubNub
     pubnub.publish().channel("door_updates").message({
-        "device_id": "door_hardware_1",
-        "status": "Unlocked",
-        "timestamp": timestamp
+        "status": action,
+        "ip": ip,
+        "timestamp": time.strftime("%Y-%m-%d %H:%M:%S")
     }).sync()
 
+def get_logs(limit: int = 50):
+    db = get_db()
+    with db.cursor() as cursor:
+        cursor.execute(
+            """
+            SELECT 
+                logtimes.timestamp,
+                logtimes.action,
+                logtimes.ip_address,
+                accounts.username
+            FROM logtimes
+            LEFT JOIN accounts ON accounts.user_id = logtimes.user_id
+            ORDER BY logtimes.timestamp DESC
+            LIMIT %s
+            """,
+            (limit,)
+        )
+        logs = cursor.fetchall()
+    db.close()
+    return logs
 
-def get_logs():
+def get_motion_logs(limit=50):
     db = get_db()
     with db.cursor() as cursor:
         cursor.execute("""
-            SELECT LogTimes.log_datetime, Users.name
-            FROM LogTimes
-            LEFT JOIN Users ON Users.user_id = LogTimes.user_id
-            ORDER BY LogTimes.log_datetime DESC;
-        """)
+            SELECT 
+                device,
+                motion_status,
+                alert_message,
+                event_timestamp,
+                received_at
+            FROM motion_logs
+            ORDER BY received_at DESC
+            LIMIT %s
+        """, (limit,))
         logs = cursor.fetchall()
     db.close()
     return logs
 
 
 # -------------------------------------------------------
+# Auth Helpers
+# -------------------------------------------------------
+def get_current_user():
+    """
+    Returns the unified logged-in user dict or None.
+    Structure:
+      {
+        "user_id": int,
+        "name": str,
+        "email": str,
+        "auth_via": "password" | "google"
+      }
+    """
+    return session.get("auth_user")
+
+
+def require_login():
+    """
+    Redirect to login if no user is logged in.
+    """
+    user = get_current_user()
+    if not user:
+        return redirect(url_for("login"))
+    return None
+
+
+# -------------------------------------------------------
 # Routes
 # -------------------------------------------------------
-@app.route('/')
+@app.route("/")
 def home():
-    return redirect(url_for("login"))
+    return render_template("index.html", title="Home", user=get_current_user())
 
 
-@app.route('/login')
+# -----------------------------
+# Email/Password Login
+# -----------------------------
+@app.route("/login", methods=["GET", "POST"])
 def login():
+    if request.method == "POST":
+        email = request.form.get("email")
+        password = request.form.get("password")
+
+        db = get_db()
+        with db.cursor() as cursor:
+            cursor.execute(
+                "SELECT user_id, username, email, password_hash FROM accounts WHERE email = %s",
+                (email,)
+            )
+            account = cursor.fetchone()
+        db.close()
+
+        if account and check_password_hash(account["password_hash"], password):
+            session["auth_user"] = {
+                "user_id": account["user_id"],
+                "name": account["username"],
+                "email": account["email"],
+                "auth_via": "password"
+            }
+            return redirect(url_for("dashboard"))
+
+        return render_template("login.html", title="Login", error="Invalid email or password")
+
     return render_template("login.html", title="Login")
 
 
-@app.route('/dashboard')
-def dashboard():
-    if "google_user" not in session:
+@app.route("/logout")
+def logout():
+    session.pop("auth_user", None)
+    # keep google tokens/id if you want, but not required
+    session.pop("google_oauth_state", None)
+    return redirect(url_for("home"))
+
+
+# -----------------------------
+# Signup
+# -----------------------------
+@app.route("/signup", methods=["GET", "POST"])
+def signup():
+    if request.method == "POST":
+        email = request.form["email"]
+        username = request.form["username"]
+        password = request.form["password"]
+
+        password_hash = generate_password_hash(password)
+
+        db = get_db()
+        with db.cursor() as cursor:
+            try:
+                cursor.execute(
+                    "INSERT INTO accounts (email, username, password_hash) VALUES (%s, %s, %s)",
+                    (email, username, password_hash)
+                )
+                db.commit()
+            except pymysql.err.IntegrityError:
+                db.close()
+                return render_template(
+                    "signup.html",
+                    error="Email or username already exists"
+                )
+        db.close()
+
         return redirect(url_for("login"))
 
+    return render_template("signup.html")
+
+
+# -----------------------------
+# Dashboard (requires login)
+# -----------------------------
+@app.route("/dashboard")
+def dashboard():
+    must_login = require_login()
+    if must_login:
+        return must_login
+
     logs = get_logs()
+    motion_logs = get_motion_logs()
 
     return render_template(
         "dashboard.html",
         logs=logs,
-        user=session.get("google_user"),
+        motion_logs=motion_logs,
+        user=get_current_user(),
         title="Dashboard"
     )
 
 
-@app.route('/control', methods=['GET', 'POST'])
+# -----------------------------
+# Upload (into Users table)
+# -----------------------------
+@app.route("/upload", methods=["GET", "POST"])
+def upload():
+    must_login = require_login()
+    if must_login:
+        return must_login
+
+    if request.method == "POST":
+        name = request.form["name"]
+        age = request.form["age"]
+        image = request.files["image"]
+
+        if image and allowed_file(image.filename):
+            filename = image.filename
+            save_path = os.path.join(app.config["UPLOAD_FOLDER"], filename)
+            image.save(save_path)
+
+            # path to store in MySQL (not absolute)
+            db_path = f"/static/uploads/{filename}"
+
+            # store in Users table
+            db = get_db()
+            with db.cursor() as cursor:
+                cursor.execute("""
+    INSERT INTO Users (user_id, name, age, last_logged_date, image)
+    VALUES (%s, %s, %s, CURDATE(), %s)
+""", (
+    str(int(time.time())),  # generate unique ID
+    name,
+    age,
+    db_path
+))
+                db.commit()
+            db.close()
+
+            return redirect(url_for("dashboard"))
+
+    return render_template("upload.html")
+
+
+# -----------------------------
+# Control Page
+# -----------------------------
+@app.route("/control", methods=["GET"])
 def control():
-    if "google_user" not in session:
-        return redirect(url_for("login"))
+    must_login = require_login()
+    if must_login:
+        return must_login
 
     global door_status
-    if request.method == "POST":
-        log_unlock_event()
-
     return render_template(
         "control.html",
         door_status=door_status,
+        user=get_current_user(),
         title="Control"
     )
 
 
-@app.route('/send_unlock', methods=['POST'])
+@app.route("/send_unlock", methods=["POST"])
 def send_unlock():
-    if "google_user" not in session:
-        return redirect(url_for("login"))
+    must_login = require_login()
+    if must_login:
+        return must_login
 
-    log_unlock_event()
+    user = get_current_user()
+    password = request.form.get("password")
+
+    global door_status
+
+    # Optional: require password
+    if not password or password.strip() == "":
+        door_status = "Locked"
+        return redirect(url_for("control"))
+
+    # Unlock
+    door_status = "Unlocked"
+
+    # Log action
+    log_action(user_id=user["user_id"], action="Unlocked")
+
+    # SEND UNLOCK COMMAND TO PUBNUB — SAME FORMAT AS FACE RECOGNITION
+    pubnub.publish().channel("door_commands").message({
+        "command": "unlock",
+        "timestamp": time.strftime("%Y-%m-%d %H:%M:%S"),
+        "source": "control_page"
+    }).sync()
+
     return redirect(url_for("control"))
 
 
-@app.route('/send_face', methods=['POST'])
-def send_face():
-    if "google_user" not in session:
-        return redirect(url_for("login"))
+@app.route("/send_lock", methods=["POST"])
+def send_lock():
+    must_login = require_login()
+    if must_login:
+        return must_login
 
-    print("Face image sent (simulated)")
+    user = get_current_user()
+
+    global door_status
+    door_status = "Locked"
+
+    # Log action
+    log_action(user_id=user["user_id"], action="Locked")
+
+    # SEND LOCK COMMAND TO PUBNUB — SAME FORMAT
+    pubnub.publish().channel("door_commands").message({
+        "command": "deny",
+        "timestamp": time.strftime("%Y-%m-%d %H:%M:%S"),
+        "source": "control_page"
+    }).sync()
+
     return redirect(url_for("control"))
 
+
+
+@app.route("/profiles/edit/<user_id>", methods=["GET", "POST"])
+def edit_profile(user_id):
+    db = get_db()
+    with db.cursor() as cursor:
+        cursor.execute("SELECT * FROM Users WHERE user_id = %s", (user_id,))
+        user = cursor.fetchone()
+
+    if not user:
+        return "User not found", 404
+
+    if request.method == "POST":
+        name = request.form["name"]
+        age = request.form["age"]
+
+        with db.cursor() as cursor:
+            cursor.execute("""
+                UPDATE Users
+                SET name = %s, age = %s
+                WHERE user_id = %s
+            """, (name, age, user_id))
+            db.commit()
+
+        db.close()
+        return redirect("/profiles")
+
+    db.close()
+    return render_template("edit_profile.html", user=user)
+
+@app.route("/profiles/delete/<user_id>")
+def delete_profile(user_id):
+    db = get_db()
+    with db.cursor() as cursor:
+        cursor.execute("DELETE FROM Users WHERE user_id = %s", (user_id,))
+        db.commit()
+    db.close()
+
+    return redirect("/profiles")
 
 # -------------------------------------------------------
 # GOOGLE LOGIN
@@ -173,11 +443,12 @@ def build_google_flow():
             "web": {
                 "client_id": GOOGLE_CLIENT_ID,
                 "client_secret": GOOGLE_CLIENT_SECRET,
-                "project_id": "keylesscontrol",
                 "auth_uri": "https://accounts.google.com/o/oauth2/auth",
                 "token_uri": "https://oauth2.googleapis.com/token",
-                "auth_provider_x509_cert_url": "https://www.googleapis.com/oauth2/v1/certs",
-                "redirect_uris": ["https://keylesscontrol.eu/google/callback"]
+                "redirect_uris": [
+                    "https://keylesscontrol.eu/google/callback",
+                    "https://www.keylesscontrol.eu/google/callback"
+                ]
             }
         },
         scopes=[
@@ -191,9 +462,17 @@ def build_google_flow():
 @app.route("/login/google")
 def login_with_google():
     flow = build_google_flow()
-    flow.redirect_uri = "https://keylesscontrol.eu/google/callback"
 
-    authorization_url, state = flow.authorization_url()
+    # Use EXACT domain of the incoming request
+    redirect_uri = request.url_root.rstrip("/") + "/google/callback"
+    flow.redirect_uri = redirect_uri
+
+    authorization_url, state = flow.authorization_url(
+        access_type='offline',
+        include_granted_scopes='true'
+    )
+
+    # store state safely
     session["google_oauth_state"] = state
 
     return redirect(authorization_url)
@@ -219,34 +498,184 @@ def google_callback():
         GOOGLE_CLIENT_ID
     )
 
-    # -----------------------------
-    # Automatically add Google user to DB
-    # -----------------------------
-    google_user_id = id_info["sub"]
+    google_email = id_info.get("email")
     google_name = id_info.get("name", "Unknown")
 
+    # 1) Ensure user exists in accounts table so logging uses accounts.user_id
     db = get_db()
     with db.cursor() as cursor:
-        cursor.execute("SELECT * FROM Users WHERE user_id = %s", (google_user_id,))
-        exists = cursor.fetchone()
+        cursor.execute(
+            "SELECT user_id, username, email FROM accounts WHERE email = %s",
+            (google_email,)
+        )
+        account = cursor.fetchone()
 
+        if not account:
+            # Create a shadow account for Google user
+            random_pw = os.urandom(16).hex()
+            password_hash = generate_password_hash(random_pw)
+            cursor.execute(
+                "INSERT INTO accounts (email, username, password_hash) VALUES (%s, %s, %s)",
+                (google_email, google_name, password_hash)
+            )
+            db.commit()
+            user_id = cursor.lastrowid
+            username = google_name
+            email = google_email
+        else:
+            user_id = account["user_id"]
+            username = account["username"]
+            email = account["email"]
+
+    db.close()
+
+    # 2) Optionally mirror into Users table (for profile/upload stuff)
+    db = get_db()
+    with db.cursor() as cursor:
+        # If Users has a user_id column tied to Google, you can adapt this.
+        # For now we just ensure a simple name-only row if needed.
+        cursor.execute(
+            "SELECT * FROM Users WHERE name = %s LIMIT 1",
+            (google_name,)
+        )
+        exists = cursor.fetchone()
         if not exists:
             cursor.execute(
-                "INSERT INTO Users (user_id, name) VALUES (%s, %s)",
-                (google_user_id, google_name)
+                "INSERT INTO Users (name, date_of_registration) VALUES (%s, CURDATE())",
+                (google_name,)
             )
             db.commit()
     db.close()
 
-    # Save user into session
-    session["google_user"] = id_info
+    # Save unified auth user
+    session["auth_user"] = {
+        "user_id": user_id,
+        "name": username,
+        "email": email,
+        "auth_via": "google"
+    }
 
-    return redirect("/dashboard")
+    return redirect(url_for("dashboard"))
 
+@app.route("/profiles")
+def profiles():
+    must_login = require_login()
+    if must_login:
+        return must_login
+
+    db = get_db()
+    with db.cursor() as cursor:
+        cursor.execute("""
+            SELECT 
+                user_id,
+                name,
+                age,
+                last_logged_date,
+                image
+            FROM Users
+            ORDER BY last_logged_date DESC;
+        """)
+        profiles = cursor.fetchall()
+    db.close()
+
+    return render_template(
+        "profiles.html",
+        profiles=profiles,
+        user=get_current_user(),
+        title="Profiles"
+    )
+
+# -------------------------------------------------------
+# Upload Config
+# -------------------------------------------------------
+BASE_DIR = os.path.dirname(os.path.abspath(__file__))
+UPLOAD_FOLDER = os.path.join(BASE_DIR, "static", "uploads")
+ALLOWED_EXT = {"png", "jpg", "jpeg"}
+
+os.makedirs(UPLOAD_FOLDER, exist_ok=True)
+app.config["UPLOAD_FOLDER"] = UPLOAD_FOLDER
+
+
+def allowed_file(filename):
+    return "." in filename and filename.rsplit(".", 1)[1].lower() in ALLOWED_EXT
+
+# -------------------------------------------------------
+# racongition Config
+# -------------------------------------------------------
+
+def send_unlock_command():
+    """Send unlock command to hardware via PubNub."""
+    try:
+        pubnub.publish().channel("door_commands").message({
+            "command": "unlock",
+            "timestamp": time.strftime("%Y-%m-%d %H:%M:%S"),
+            "source": "face_recognition"
+        }).sync()
+        print("PubNub: Unlock command sent.")
+    except Exception as e:
+        print(f"PubNub Error: {e}")
+
+def send_deny_command():
+    try:
+        pubnub.publish().channel("door_commands").message({
+            "command": "deny",
+            "timestamp": time.strftime("%Y-%m-%d %H:%M:%S"),
+            "source": "face_recognition"
+        }).sync()
+        print("PubNub: Deny command sent.")
+    except Exception as e:
+        print(f"PubNub Error: {e}")
+
+
+@app.route("/recognize", methods=["GET", "POST"])
+def recognize():
+    must_login = require_login()
+    if must_login:
+        return must_login
+
+    if request.method == "POST":
+        image = request.files.get("image")
+
+        if not image:
+            return render_template("recognize.html", error="No image uploaded")
+
+        temp_path = os.path.join(UPLOAD_FOLDER, "temp_recognition.jpg")
+        image.save(temp_path)
+
+        db = get_db()
+        with db.cursor() as cursor:
+            cursor.execute("SELECT user_id, name, image FROM Users")
+            users = cursor.fetchall()
+        db.close()
+
+        match, user_row = compare_to_database(temp_path, users)
+
+        if match:
+            send_unlock_command()
+
+            user = get_current_user()
+            if user:
+                log_action(user_id=user["user_id"], action="Unlocked")
+
+
+            return render_template(
+                "recognize_result.html",
+                status="match",
+                user=user_row
+            )
+
+        send_deny_command()
+
+        return render_template(
+            "recognize_result.html",
+            status="nomatch",
+            user=None
+        )
+
+    return render_template("recognize.html")
 
 # -------------------------------------------------------
 # Local run
 # -------------------------------------------------------
 if __name__ == "__main__":
     app.run(debug=True)
-

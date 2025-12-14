@@ -14,14 +14,25 @@
             <div class="collapse navbar-collapse">
                 <ul class="navbar-nav ms-auto">
                     <li class="nav-item">
+                        <a class="nav-link" href="/">Home</a>
+                    </li>                    
+                    <li class="nav-item">
                         <a class="nav-link text-white" href="{{ url_for('dashboard') }}">Dashboard</a>
                     </li>
+                               
                     <li class="nav-item">
                         <a class="nav-link text-white" href="{{ url_for('control') }}">Control</a>
                     </li>
                     <li class="nav-item">
                         <a class="nav-link text-white" href="{{ url_for('login') }}">Logout</a>
                     </li>
+<li class="nav-item">
+    <a class="nav-link" href="{{ url_for('profiles') }}">Profiles</a>
+</li>
+<li class="nav-item">
+    <a class="nav-link" href="/recognize">Recognize</a>
+</li>
+
                 </ul>
             </div>
         </div>
