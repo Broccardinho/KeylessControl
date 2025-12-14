@@ -38,6 +38,18 @@ DB_NAME = os.environ.get("DB_NAME")
 GOOGLE_CLIENT_ID = os.environ.get("GOOGLE_CLIENT_ID")
 GOOGLE_CLIENT_SECRET = os.environ.get("GOOGLE_CLIENT_SECRET")
 
+# -------------------------------------------------------
+# Encryption (Fernet)
+# -------------------------------------------------------
+from cryptography.fernet import Fernet
+
+FERNET_KEY = os.environ.get("FERNET_KEY")
+
+if not FERNET_KEY:
+    raise RuntimeError("FERNET_KEY is not set in environment variables")
+
+fernet = Fernet(FERNET_KEY)
+
 
 # -------------------------------------------------------
 # DB Helper (opens fresh connection every call)
@@ -115,6 +127,24 @@ def get_logs(limit: int = 50):
             """,
             (limit,)
         )
+        logs = cursor.fetchall()
+    db.close()
+    return logs
+
+def get_motion_logs(limit=50):
+    db = get_db()
+    with db.cursor() as cursor:
+        cursor.execute("""
+            SELECT 
+                device,
+                motion_status,
+                alert_message,
+                event_timestamp,
+                received_at
+            FROM motion_logs
+            ORDER BY received_at DESC
+            LIMIT %s
+        """, (limit,))
         logs = cursor.fetchall()
     db.close()
     return logs
@@ -238,10 +268,12 @@ def dashboard():
         return must_login
 
     logs = get_logs()
+    motion_logs = get_motion_logs()
 
     return render_template(
         "dashboard.html",
         logs=logs,
+        motion_logs=motion_logs,
         user=get_current_user(),
         title="Dashboard"
     )
@@ -318,17 +350,23 @@ def send_unlock():
 
     global door_status
 
-    # Optional: if you want a secondary PIN/password check for unlocking
+    # Optional: require password
     if not password or password.strip() == "":
         door_status = "Locked"
         return redirect(url_for("control"))
 
-    # If password check is needed, you can verify here against some user-specific PIN
-    # For now, any non-empty value unlocks.
+    # Unlock
     door_status = "Unlocked"
 
     # Log action
     log_action(user_id=user["user_id"], action="Unlocked")
+
+    # SEND UNLOCK COMMAND TO PUBNUB — SAME FORMAT AS FACE RECOGNITION
+    pubnub.publish().channel("door_commands").message({
+        "command": "unlock",
+        "timestamp": time.strftime("%Y-%m-%d %H:%M:%S"),
+        "source": "control_page"
+    }).sync()
 
     return redirect(url_for("control"))
 
@@ -347,7 +385,15 @@ def send_lock():
     # Log action
     log_action(user_id=user["user_id"], action="Locked")
 
+    # SEND LOCK COMMAND TO PUBNUB — SAME FORMAT
+    pubnub.publish().channel("door_commands").message({
+        "command": "deny",
+        "timestamp": time.strftime("%Y-%m-%d %H:%M:%S"),
+        "source": "control_page"
+    }).sync()
+
     return redirect(url_for("control"))
+
 
 
 @app.route("/profiles/edit/<user_id>", methods=["GET", "POST"])
@@ -609,7 +655,7 @@ def recognize():
 
             user = get_current_user()
             if user:
-                log_action(user_id=user["user_id"], action="FaceUnlock")
+                log_action(user_id=user["user_id"], action="Unlocked")
 
 
             return render_template(

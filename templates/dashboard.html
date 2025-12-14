@@ -4,6 +4,42 @@
 <h2>Dashboard</h2>
 <p class="text-muted">System activity logs</p>
 
+<h4 class="mt-5">Motion Detection Logs</h4>
+
+<table class="table table-striped table-bordered">
+    <thead class="table-dark">
+        <tr>
+            <th>Device</th>
+            <th>Status</th>
+            <th>Alert</th>
+            <th>Event Time</th>
+            <th>Received</th>
+        </tr>
+    </thead>
+    <tbody>
+        {% for log in motion_logs %}
+        <tr>
+            <td>{{ log.device }}</td>
+            <td>
+                <span class="text-danger fw-bold">
+                    {{ log.motion_status }}
+                </span>
+            </td>
+            <td>{{ log.alert_message }}</td>
+            <td>{{ log.event_timestamp }}</td>
+            <td>{{ log.received_at }}</td>
+        </tr>
+        {% else %}
+        <tr>
+            <td colspan="5" class="text-center text-muted">
+                No motion detected
+            </td>
+        </tr>
+        {% endfor %}
+    </tbody>
+</table>
+
+
 <div class="card p-4 shadow-sm">
     <h4 class="mb-3">Door Activity</h4>
 
@@ -23,10 +59,6 @@
                     the door at
                     <span class="text-primary">{{ log.timestamp }}</span>
 
-                    {% if log.ip_address %}
-                        <small class="text-muted">({{ log.ip_address }})</small>
-                    {% endif %}
-
                 </li>
             {% endfor %}
         </ul>
@@ -34,5 +66,6 @@
         <p class="text-muted">No logs yet.</p>
     {% endif %}
 </div>
+
 
 {% endblock %}
